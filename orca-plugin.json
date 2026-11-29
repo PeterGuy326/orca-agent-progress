@@ -1,0 +1,75 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "agent-progress",
+  "name": "Agent Progress",
+  "version": "0.1.0",
+  "description": "Per-task progress from verified milestones, failing tests and plan changes — an estimate you can check, not a percentage an agent guessed.",
+  "author": {
+    "name": "PeterGuy326",
+    "url": "https://github.com/PeterGuy326"
+  },
+  "repository": "https://github.com/PeterGuy326/orca-agent-progress",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "pluginApi": 1,
+  "main": "worker/main.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "progress",
+        "title": "Agent Progress",
+        "icon": "gauge",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "progress.refresh",
+        "title": "Agent Progress: Refresh"
+      },
+      {
+        "id": "progress.markAllSeen",
+        "title": "Agent Progress: Mark every task as seen"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "stateDir",
+        "title": "State folder",
+        "description": "Folder the progress CLI writes into, relative to each workspace root.",
+        "type": "string",
+        "default": ".progress"
+      },
+      {
+        "key": "rowLimit",
+        "title": "Tasks per page",
+        "description": "How many tasks the panel lists at once.",
+        "type": "integer",
+        "default": 8,
+        "minimum": 1,
+        "maximum": 40
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}

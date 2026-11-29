@@ -1,0 +1,735 @@
+#!/usr/bin/env python3
+"""progress - 不给假百分比，只给可验证的节点、趋势和差分。
+
+进度 = 已验收的节点 / 当前计划的节点（计划随时可改，改了留痕）
+趋势 = 失败测试数、未决问题数的走向（过程自然产生，不依赖计划）
+差分 = 距你上次查看之后发生了什么
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone, timedelta
+
+STATE_DIR = ".progress"
+BARS = "▁▂▃▄▅▆▇█"
+HISTORY_CAP = 60
+LOG_CAP = 400
+
+
+def now():
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def parse_ts(s):
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def ago(s):
+    t = parse_ts(s)
+    if not t:
+        return "—"
+    d = datetime.now(timezone.utc) - t
+    sec = int(d.total_seconds())
+    if sec < 60:
+        return f"{sec} 秒前"
+    if sec < 3600:
+        return f"{sec // 60} 分钟前"
+    if sec < 86400:
+        return f"{sec // 3600} 小时前"
+    return f"{sec // 86400} 天前"
+
+
+# ---------- 颜色 ----------
+
+class C:
+    def __init__(self, on):
+        self.on = on
+
+    def _w(self, code, s):
+        return f"\033[{code}m{s}\033[0m" if self.on else s
+
+    def dim(self, s):
+        return self._w("2", s)
+
+    def bold(self, s):
+        return self._w("1", s)
+
+    def green(self, s):
+        return self._w("32", s)
+
+    def yellow(self, s):
+        return self._w("33", s)
+
+    def red(self, s):
+        return self._w("31", s)
+
+    def cyan(self, s):
+        return self._w("36", s)
+
+    def magenta(self, s):
+        return self._w("35", s)
+
+
+# ---------- 状态读写 ----------
+
+def tasks_dir(root):
+    return os.path.join(root, "tasks")
+
+
+def slugify(s):
+    s = re.sub(r"[^\w\u4e00-\u9fff-]+", "-", s.strip()).strip("-")
+    return s or "task"
+
+
+def state_path(root, slug):
+    return os.path.join(tasks_dir(root), slug + ".json")
+
+
+def save(root, st):
+    os.makedirs(tasks_dir(root), exist_ok=True)
+    st["updated"] = now()
+    path = state_path(root, st["slug"])
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def log(st, kind, text):
+    st.setdefault("log", []).append({"at": now(), "kind": kind, "text": text})
+    del st["log"][:-LOG_CAP]
+
+
+def snapshot(st):
+    st.setdefault("history", []).append({
+        "at": now(),
+        "fail": (st.get("tests") or {}).get("fail"),
+        "q": st.get("questions", 0),
+        "commits": st.get("commits", 0),
+        "done": len([m for m in st["plan"] if m["done"]]),
+        "plan_len": len(st["plan"]),
+    })
+    del st["history"][:-HISTORY_CAP]
+
+
+def find_task(root, want):
+    d = tasks_dir(root)
+    if not os.path.isdir(d):
+        die("还没有任何任务，先跑：progress init \"任务标题\"")
+    files = [f for f in os.listdir(d) if f.endswith(".json")]
+    if not files:
+        die("还没有任何任务，先跑：progress init \"任务标题\"")
+    if want:
+        p = os.path.join(d, want + ".json")
+        if not os.path.exists(p):
+            die(f"找不到任务 {want}，现有：{', '.join(f[:-5] for f in files)}")
+        return load(p)
+    if len(files) == 1:
+        return load(os.path.join(d, files[0]))
+    die("有多个任务，用 -t <slug> 指定，或跑 progress ps 看列表")
+
+
+def load(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def all_tasks(root):
+    d = tasks_dir(root)
+    if not os.path.isdir(d):
+        return []
+    out = []
+    for f in sorted(os.listdir(d)):
+        if f.endswith(".json"):
+            try:
+                out.append(load(os.path.join(d, f)))
+            except (json.JSONDecodeError, OSError):
+                pass
+    return sorted(out, key=lambda s: s.get("updated", ""), reverse=True)
+
+
+def die(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+
+# ---------- 外部信号 ----------
+
+def git(root, *args):
+    try:
+        r = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, timeout=20)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def refresh_git(root, st):
+    base = (st.get("git") or {}).get("base")
+    if not base:
+        return
+    repo = st.get("repo") or root
+    cnt = git(repo, "rev-list", "--count", f"{base}..HEAD")
+    st["commits"] = int(cnt) if cnt.isdigit() else 0
+    dirty = git(repo, "status", "--porcelain")
+    st["dirty"] = len([ln for ln in dirty.splitlines() if ln.strip()])
+
+
+FAIL_PATTERNS = [
+    (re.compile(r"Tests?:\s+.*?(\d+)\s+failed", re.I), 1),
+    (re.compile(r"(\d+)\s+failing", re.I), 1),
+    (re.compile(r"(\d+)\s+failed", re.I), 1),
+    (re.compile(r"(\d+)\s+errors?\b", re.I), 1),
+]
+
+
+def parse_fail(output, rc):
+    if rc == 0:
+        return 0
+    for pat, grp in FAIL_PATTERNS:
+        m = pat.search(output)
+        if m:
+            return int(m.group(grp))
+    hits = len(re.findall(r"^(?:FAIL|✗|×|ERROR)\b", output, re.M))
+    return hits or 1
+
+
+def run_tests(cmd, cwd=None):
+    started = time.time()
+    try:
+        r = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True, timeout=900)
+        out = (r.stdout or "") + (r.stderr or "")
+        return parse_fail(out, r.returncode), r.returncode, time.time() - started
+    except subprocess.TimeoutExpired:
+        return -1, 124, time.time() - started
+
+
+# ---------- 渲染 ----------
+
+def bar(done, total, width=10, c=None):
+    if total <= 0:
+        return c.dim("░" * width) if c else "░" * width
+    filled = int(round(width * done / total))
+    filled = max(0, min(width, filled))
+    on, off = "█" * filled, "░" * (width - filled)
+    if not c:
+        return on + off
+    return (c.green(on) if done == total else c.cyan(on)) + c.dim(off)
+
+
+def spark(vals, c=None):
+    vals = [v for v in vals if isinstance(v, int) and v >= 0]
+    if len(vals) < 2:
+        return ""
+    hi = max(vals)
+    lo = min(vals)
+    if hi == lo:
+        return c.dim(BARS[3] * len(vals)) if c else BARS[3] * len(vals)
+    out = ""
+    for v in vals[-10:]:
+        idx = int(round((v - lo) / (hi - lo) * (len(BARS) - 1)))
+        out += BARS[idx]
+    return c.dim(out) if c else out
+
+
+def arrow(prev, cur, c=None, lower_better=True):
+    if prev is None or cur is None:
+        return ""
+    if cur == prev:
+        return ""
+    good = cur < prev if lower_better else cur > prev
+    sym = "↓" if cur < prev else "↑"
+    txt = f"{prev}→{cur}{sym}"
+    if not c:
+        return txt
+    return (c.green if good else c.red)(txt)
+
+
+def mark_seen(st):
+    st["last_seen"] = now()
+    st["seen_seq"] = len(st.get("history") or [])
+    st["seen_replans"] = len(st.get("replans") or [])
+
+
+def delta_block(st, c):
+    """距上次查看之后的差分——这是这个工具的重点。"""
+    hist = st.get("history") or []
+    seq = st.get("seen_seq")
+    if not hist:
+        return []
+    if not seq:
+        base = hist[0]
+        label = "自建立以来（还没设查看基准）"
+    else:
+        idx = min(seq, len(hist)) - 1
+        if idx < 0:
+            return []
+        base = hist[idx]
+        label = "距你上次查看"
+    cur = {
+        "done": len([m for m in st["plan"] if m["done"]]),
+        "commits": st.get("commits", 0),
+        "fail": (st.get("tests") or {}).get("fail"),
+        "q": st.get("questions", 0),
+        "plan_len": len(st["plan"]),
+    }
+    parts = []
+    dd = cur["done"] - base.get("done", 0)
+    if dd:
+        parts.append(("+" if dd > 0 else "") + f"{dd} 节点")
+    dc = cur["commits"] - base.get("commits", 0)
+    if dc:
+        parts.append(f"{'+' if dc > 0 else ''}{dc} commit")
+    if cur["fail"] is not None and base.get("fail") is not None and cur["fail"] != base["fail"]:
+        parts.append(arrow(base["fail"], cur["fail"], c) + " 失败测试")
+    dq = cur["q"] - base.get("q", 0)
+    if dq:
+        parts.append(("+" if dq > 0 else "") + f"{dq} 未决问题")
+    dr = len(st.get("replans") or []) - (st.get("seen_replans") or 0)
+    if dr > 0:
+        parts.append((c.magenta if c else str)(f"⟳ 计划变更 {dr} 次") + "（progress log 看原因）")
+    if not parts:
+        return [c.dim(f"{label}：无变化")] if c else [f"{label}：无变化"]
+    head = c.dim(f"{label}：") if c else f"{label}："
+    return [head + " · ".join(parts)]
+
+
+def render(st, c, width=10):
+    done = len([m for m in st["plan"] if m["done"]])
+    total = len(st["plan"])
+    lines = []
+    head = c.bold(st.get("title") or st["slug"]) if c else (st.get("title") or st["slug"])
+    pv = st.get("plan_version", 1)
+    rp = len(st.get("replans") or [])
+    meta = []
+    meta.append(f"计划 v{pv}")
+    if rp:
+        meta.append(f"⟳{rp}")
+    if st.get("blocked"):
+        meta.append(c.yellow("⚠ 阻塞") if c else "⚠ 阻塞")
+    meta_s = " · ".join(meta)
+    lines.append(f"{head}  {bar(done, total, width, c)}  {done}/{total}  {c.dim(meta_s) if c else meta_s}")
+
+    seg = []
+    t = st.get("tests") or {}
+    if t.get("fail") is not None:
+        fv = t["fail"]
+        fcol = (c.green if fv == 0 else c.red if fv > 0 else c.dim)
+        seg.append("tests " + (fcol(str(fv)) if c else str(fv)) + " 失败")
+        sp = spark([h.get("fail") for h in (st.get("history") or [])], c)
+        if sp:
+            seg.append(sp)
+    if t.get("pass"):
+        seg.append(f"{t['pass']} 通过")
+    if st.get("commits"):
+        seg.append(f"+{st['commits']} commit")
+    if st.get("dirty"):
+        seg.append(f"{st['dirty']} 未提交")
+    q = st.get("questions", 0)
+    if q:
+        qt = c.yellow(f"未决 {q}") if c else f"未决 {q}"
+        seg.append(qt)
+    if seg:
+        lines.append("  " + " · ".join(seg))
+
+    lines.extend("  " + ln for ln in delta_block(st, c))
+
+    if st.get("blocked"):
+        lines.append("  " + (c.yellow("⚠ " + st["blocked"]) if c else "⚠ " + st["blocked"]))
+
+    if not total:
+        lines.append("  " + (c.dim("还没有节点：progress add \"<可验收的条件>\"") if c else "还没有节点"))
+
+    pend = [m for m in st["plan"] if not m["done"]][:3]
+    for m in pend:
+        lines.append("  " + (c.dim(f"○ {m['id']}. {m['text']}") if c else f"○ {m['id']}. {m['text']}"))
+    if len([m for m in st["plan"] if not m["done"]]) > 3:
+        rest = len([m for m in st["plan"] if not m["done"]]) - 3
+        lines.append("  " + (c.dim(f"… 还有 {rest} 个节点") if c else f"… 还有 {rest} 个节点"))
+    if total and done == total:
+        lines.append("  " + (c.green("✓ 当前计划全部验收通过") if c else "✓ 当前计划全部验收通过"))
+    lines.append("  " + (c.dim(f"更新 {ago(st.get('updated'))}") if c else f"更新 {ago(st.get('updated'))}"))
+    return "\n".join(lines)
+
+
+def dwidth(s):
+    import unicodedata
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in s)
+
+
+def dpad(s, w):
+    return s + " " * max(0, w - dwidth(s))
+
+
+def render_ps(tasks, c):
+    if not tasks:
+        return "没有任务。progress init \"任务标题\""
+    newest = max((t.get("updated") or "" for t in tasks), default=None)
+    head = f"{len(tasks)} 个任务"
+    if newest:
+        head += f" · 最近更新 {ago(newest)}"
+    lines = [c.dim(head) if c else head, ""]
+    for st in tasks:
+        done = len([m for m in st["plan"] if m["done"]])
+        total = len(st["plan"])
+        t = st.get("tests") or {}
+        bits = []
+        if t.get("fail") is not None:
+            fv = str(t["fail"])
+            if c:
+                fv = (c.green if t["fail"] == 0 else c.red)(fv)
+            bits.append("tests " + fv)
+            sp = spark([h.get("fail") for h in (st.get("history") or [])], c)
+            if sp:
+                bits.append(sp)
+        if st.get("commits"):
+            bits.append(f"+{st['commits']}c")
+        if st.get("questions"):
+            bits.append(f"未决{st['questions']}")
+        if st.get("blocked"):
+            bits.append(c.yellow("⚠") if c else "⚠")
+        if st.get("updated"):
+            bits.append(ago(st["updated"]))
+        title = (st.get("title") or st["slug"])[:18]
+        left = dpad(title, 22)
+        if c:
+            left = c.bold(title) + " " * max(0, 22 - dwidth(title))
+        lines.append("  " + left + " " + bar(done, total, 8, c) + f" {done}/{total}".ljust(6)
+                     + "  " + (c.dim(" · ".join(bits)) if c else " · ".join(bits)))
+    return "\n".join(lines)
+
+
+# ---------- 子命令 ----------
+
+def cmd_init(a, root):
+    slug = a.slug or slugify(os.path.basename(os.path.abspath(getattr(a, "repo", None) or root)) or "task")
+    p = state_path(root, slug)
+    if os.path.exists(p) and not a.force:
+        die(f"任务 {slug} 已存在（{p}）；用 --force 重建")
+    st = {
+        "slug": slug,
+        "title": a.title,
+        "created": now(),
+        "updated": now(),
+        "plan": [],
+        "plan_version": 1,
+        "replans": [],
+        "questions": 0,
+        "blocked": None,
+        "tests": None,
+        "commits": 0,
+        "repo": getattr(a, "repo", None),
+        "git": {"base": git(getattr(a, "repo", None) or root, "rev-parse", "HEAD") or None},
+        "last_seen": None,
+        "history": [],
+        "log": [],
+    }
+    log(st, "init", a.title)
+    save(root, st)
+    print(f"已创建任务 {slug} → {p}")
+    if not st["git"]["base"]:
+        print("（当前目录不是 git 仓库，commit 信号不可用）")
+
+
+def cmd_add(a, root):
+    st = find_task(root, a.task)
+    mid = max([m["id"] for m in st["plan"]] or [0]) + 1
+    st["plan"].append({"id": mid, "text": a.text, "done": False, "done_at": None})
+    log(st, "add", a.text)
+    snapshot(st)
+    save(root, st)
+    print(f"+ 节点 {mid}: {a.text}")
+
+
+def pick_milestone(st, ref):
+    for m in st["plan"]:
+        if str(m["id"]) == str(ref):
+            return m
+    hits = [m for m in st["plan"] if ref in m["text"]]
+    if len(hits) == 1:
+        return hits[0]
+    return hits[0] if hits else None
+
+
+def cmd_done(a, root):
+    st = find_task(root, a.task)
+    m = pick_milestone(st, a.ref)
+    if not m:
+        die(f"找不到节点 {a.ref}")
+    m["done"] = True
+    m["done_at"] = now()
+    log(st, "done", m["text"])
+    snapshot(st)
+    save(root, st)
+    done = len([x for x in st["plan"] if x["done"]])
+    print(f"✓ [{done}/{len(st['plan'])}] {m['text']}")
+
+
+def cmd_undo(a, root):
+    st = find_task(root, a.task)
+    m = pick_milestone(st, a.ref)
+    if not m:
+        die(f"找不到节点 {a.ref}")
+    m["done"] = False
+    m["done_at"] = None
+    log(st, "undo", m["text"])
+    snapshot(st)
+    save(root, st)
+    print(f"↺ 重新打开: {m['text']}")
+
+
+def cmd_replan(a, root):
+    st = find_task(root, a.task)
+    st["plan_version"] = st.get("plan_version", 1) + 1
+    st.setdefault("replans", []).append({
+        "at": now(), "reason": a.reason, "plan_size": len(st["plan"]),
+    })
+    log(st, "replan", a.reason)
+    snapshot(st)
+    save(root, st)
+    print(f"⟳ 计划改为 v{st['plan_version']}（{len(st['plan'])} 节点）: {a.reason}")
+
+
+def cmd_drop(a, root):
+    st = find_task(root, a.task)
+    m = pick_milestone(st, a.ref)
+    if not m:
+        die(f"找不到节点 {a.ref}")
+    st["plan"] = [x for x in st["plan"] if x["id"] != m["id"]]
+    log(st, "drop", m["text"])
+    st["plan_version"] = st.get("plan_version", 1) + 1
+    st.setdefault("replans", []).append({
+        "at": now(), "reason": f"砍掉节点：{m['text']}", "plan_size": len(st["plan"]),
+    })
+    snapshot(st)
+    save(root, st)
+    print(f"- 砍掉节点: {m['text']}（计划 v{st['plan_version']}）")
+
+
+def cmd_q(a, root):
+    st = find_task(root, a.task)
+    cur = st.get("questions", 0)
+    if a.op == "+":
+        st["questions"] = cur + (a.n or 1)
+    elif a.op == "-":
+        st["questions"] = max(0, cur - (a.n or 1))
+    else:
+        st["questions"] = a.n or 0
+    log(st, "q", f"{st['questions']}")
+    snapshot(st)
+    save(root, st)
+    print(f"未决问题: {st['questions']}")
+
+
+def cmd_block(a, root):
+    st = find_task(root, a.task)
+    st["blocked"] = a.reason
+    log(st, "block", a.reason)
+    save(root, st)
+    print(f"⚠ 已标记阻塞: {a.reason}")
+
+
+def cmd_unblock(a, root):
+    st = find_task(root, a.task)
+    st["blocked"] = None
+    log(st, "unblock", "")
+    save(root, st)
+    print("✓ 解除阻塞")
+
+
+def cmd_tests(a, root):
+    st = find_task(root, a.task)
+    if a.cmd:
+        print(f"$ {a.cmd}", flush=True)
+        fail, rc, dur = run_tests(a.cmd, cwd=st.get("repo"))
+        passed = a.pass_ if a.pass_ is not None else st.get("tests", {}).get("pass", 0) if st.get("tests") else 0
+        st["tests"] = {"fail": fail, "pass": passed, "at": now(), "dur": round(dur, 1), "rc": rc}
+        log(st, "tests", f"fail={fail} rc={rc} {dur:.1f}s")
+        snapshot(st)
+        save(root, st)
+        print(f"失败 {fail} 个 · 退出码 {rc} · {dur:.1f}s")
+        return
+    fail = a.fail if a.fail is not None else (st.get("tests") or {}).get("fail")
+    passed = a.pass_ if a.pass_ is not None else (st.get("tests") or {}).get("pass")
+    if fail is None:
+        die("要么 --cmd 跑一次，要么 --fail N 直接给数")
+    st["tests"] = {"fail": fail, "pass": passed or 0, "at": now(), "rc": 0 if fail == 0 else 1}
+    log(st, "tests", f"fail={fail}")
+    snapshot(st)
+    save(root, st)
+    print(f"失败 {fail} 个")
+
+
+def cmd_seen(a, root):
+    st = find_task(root, a.task)
+    mark_seen(st)
+    save(root, st)
+    print("已记下：从现在起的差分从这里算")
+
+
+def cmd_status(a, root):
+    c = C(color_on(a))
+    st = find_task(root, a.task)
+    refresh_git(root, st)
+    if a.json:
+        print(json.dumps(st, ensure_ascii=False, indent=2))
+        return
+    print(render(st, c))
+    if sys.stdout.isatty():
+        mark_seen(st)
+        save(root, st)
+        print(c.dim("（差分基准已更新，下次看的就是这之后的变化）"))
+
+
+def cmd_log(a, root):
+    c = C(color_on(a))
+    st = find_task(root, a.task)
+    marks = {"done": ("✓", c.green), "replan": ("⟳", c.magenta), "drop": ("-", c.yellow),
+             "block": ("⚠", c.yellow), "unblock": ("✓", c.green), "tests": ("·", c.cyan),
+             "add": ("+", c.dim), "q": ("?", c.dim), "init": ("◆", c.dim),
+             "seen": ("", c.dim), "undo": ("↺", c.yellow)}
+    for ev in (st.get("log") or [])[-a.n:]:
+        sym, col = marks.get(ev["kind"], ("·", c.dim))
+        print(f"{c.dim(ev['at'][11:19])}  {col(sym).ljust(2)} {ev['text']}")
+
+
+def cmd_ps(a, root):
+    c = C(color_on(a))
+    print(render_ps(all_tasks(root), c))
+
+
+def cmd_watch(a, root):
+    c = C(color_on(a))
+    if not a.all:
+        base_st = find_task(root, a.task)
+        mark_seen(base_st)
+        save(root, base_st)
+    try:
+        while True:
+            if a.all:
+                body = render_ps(all_tasks(root), c)
+            else:
+                st = find_task(root, a.task)
+                refresh_git(root, st)
+                if a.tests_cmd and (time.time() - LAST_TEST[0] >= a.test_interval):
+                    LAST_TEST[0] = time.time()
+                    fail, rc, dur = run_tests(a.tests_cmd, cwd=st.get("repo"))
+                    st["tests"] = {"fail": fail, "pass": st.get("tests", {}).get("pass", 0) if st.get("tests") else 0,
+                                   "at": now(), "dur": round(dur, 1), "rc": rc}
+                    snapshot(st)
+                    save(root, st)
+                body = render(st, c)
+            if a.once:
+                print(body)
+                return
+            sys.stdout.write("\033[2J\033[H")
+            print(body)
+            print("\n" + c.dim(f"每 {a.interval}s 刷新 · Ctrl-C 退出 · progress seen 重置差分基准"))
+            sys.stdout.flush()
+            time.sleep(a.interval)
+    except KeyboardInterrupt:
+        print()
+
+
+LAST_TEST = [0.0]
+
+
+# ---------- CLI ----------
+
+def color_on(a, stream=sys.stdout):
+    if getattr(a, "color", False):
+        return True
+    if getattr(a, "no_color", False):
+        return False
+    return stream.isatty()
+
+
+def main(argv):
+    p = argparse.ArgumentParser(prog="progress", description="可验证的 agent 进度：节点 + 趋势 + 差分")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("-d", "--dir", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    common.add_argument("-t", "--task", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    common.add_argument("--no-color", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+
+    p.add_argument("-d", "--dir", default=None, help="状态目录（默认取 git 根或当前目录下的 .progress）")
+    p.add_argument("-t", "--task", default=None, help="任务 slug")
+    p.add_argument("--no-color", action="store_true")
+    p.add_argument("--color", action="store_true", help="强制开色")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, help_):
+        sp = sub.add_parser(name, help=help_, parents=[common])
+        sp.set_defaults(fn=fn)
+        return sp
+
+    sp = add("init", cmd_init, "新建任务")
+    sp.add_argument("title")
+    sp.add_argument("--slug")
+    sp.add_argument("--force", action="store_true")
+
+    sp = add("add", cmd_add, "加一个待验收节点")
+    sp.add_argument("text")
+
+    sp = add("done", cmd_done, "节点验收通过")
+    sp.add_argument("ref")
+
+    sp = add("undo", cmd_undo, "撤销验收")
+    sp.add_argument("ref")
+
+    sp = add("replan", cmd_replan, "计划变更（自动记版本）")
+    sp.add_argument("reason")
+
+    sp = add("drop", cmd_drop, "砍掉节点")
+    sp.add_argument("ref")
+
+    sp = add("q", cmd_q, "未决问题数")
+    sp.add_argument("op", choices=["+", "-", "="])
+    sp.add_argument("n", nargs="?", type=int)
+
+    sp = add("block", cmd_block, "标记阻塞")
+    sp.add_argument("reason")
+
+    add("unblock", cmd_unblock, "解除阻塞")
+
+    sp = add("tests", cmd_tests, "记录失败测试数（可自动跑命令）")
+    sp.add_argument("--fail", type=int)
+    sp.add_argument("--pass", dest="pass_", type=int)
+    sp.add_argument("--cmd")
+
+    add("seen", cmd_seen, "记下\"我现在看过了\"，之后算差分")
+
+    sp = add("status", cmd_status, "看一次")
+    sp.add_argument("--json", action="store_true")
+
+    add("ps", cmd_ps, "所有任务一屏")
+
+    sp = add("log", cmd_log, "决策与事件轨迹")
+    sp.add_argument("-n", type=int, default=25)
+
+    sp = add("watch", cmd_watch, "持续刷新")
+    sp.add_argument("--interval", type=float, default=2.0)
+    sp.add_argument("--tests-cmd", help="定时跑这个命令，自动采失败数")
+    sp.add_argument("--test-interval", type=float, default=120.0)
+    sp.add_argument("--all", action="store_true", help="刷新所有任务")
+    sp.add_argument("--once", action="store_true")
+
+    a = p.parse_args(argv)
+
+    top = git(os.getcwd(), "rev-parse", "--show-toplevel")
+    a.repo = top or os.getcwd()
+    root = a.dir or os.path.join(a.repo, STATE_DIR)
+    a.fn(a, root)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
