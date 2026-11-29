@@ -51,6 +51,14 @@
         "default": ".progress"
       },
       {
+        "key": "extraRoots",
+        "title": "Extra roots",
+        "description": "One path per line, for workspaces Orca does not list on this host (for example \\\\wsl.localhost\\Ubuntu-22.04\\home\\you\\project).",
+        "type": "string",
+        "multiline": true,
+        "default": ""
+      },
+      {
         "key": "rowLimit",
         "title": "Tasks per page",
         "description": "How many tasks the panel lists at once.",

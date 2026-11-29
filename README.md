@@ -6,7 +6,7 @@
 - **趋势** = 失败测试数在降、commit 在增、未决问题在收敛（过程自然产生，不依赖一开始猜对）
 - **差分** = 距你上次查看之后发生了什么（这才是人感知进度的方式）
 
-面板长这样：
+面板长这样（示意；文末"局限"一节有 Orca 真实渲染的空态截图）：
 
 ```
 进度                                        2 阻塞  4 任务  [刷新]
@@ -38,6 +38,20 @@ Agent 内部没有"完成度"这个变量。所有 `63%` 都是它猜的，会�
 | commit 数 | Orca 工作区的 git 本身 | 高 |
 | 计划变更 | `progress replan "<原因>"` | 高（原因由 agent 写，你能审） |
 | agent 状态 | Orca 的 `agent.status.changed` | 高（Orca 自己的事实） |
+
+## 它只看得到这个 host 的工作区
+
+Orca 的插件跑在**安装它的那个 host** 上。你的 agent 在 WSL 远程 runtime 里，而那个 runtime
+目前不带插件服务（`Plugin service is not available on this runtime`），所以插件只能装在 Windows
+侧 —— 但 Windows 侧的 `workspace.list` / `project.list` 是空的（工作区登记在 WSL 那边）。
+
+面板因此一开始是空的。两种办法：
+
+1. 在面板空态里贴工作区路径（如 `\\wsl.localhost\Ubuntu-22.04\home\you\project`），点"加入这个路径"；
+2. 或 **Settings → Plugins → Agent Progress → Extra roots**，一行一个路径。
+
+`/home/you/project` 这样的 POSIX 路径会被自动映射到 WSL 共享路径，所以贴 WSL 里的原样路径也可以。
+等远程 runtime 支持插件后，装在 WSL 侧就能自动发现，不再需要这一步。
 
 ## 安装
 
@@ -91,6 +105,7 @@ chmod +x ~/.local/bin/progress
 | 键 | 默认 | 作用 |
 | --- | --- | --- |
 | `stateDir` | `.progress` | 状态目录名，相对每个工作区根 |
+| `extraRoots` | 空 | 要扫描的额外根路径，一行一个（WSL 工作区就靠它） |
 | `rowLimit` | `8` | 面板一次列多少个任务 |
 
 ## 开发
@@ -106,6 +121,8 @@ orca plugin dev load <dir>      # 边改边看
 `plugin test` 用 Orca 自己 ship 的运行时跑，所以 `orca` / `orca/testing` 的导入是真的。
 
 ## 局限（说清楚）
+
+![面板空态，Orca 真实渲染](docs/panel.png)
 
 - 节点打点的真假取决于验收命令，不取决于 agent 的自述
 - 失败测试趋势只有在你给了 `--cmd` 或 `--fail` 时才有

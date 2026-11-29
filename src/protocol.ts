@@ -56,6 +56,8 @@ declare module 'orca' {
     'progress.snapshot': { input: { limit?: number }; output: Snapshot }
     /** Move one task's "since you last looked" baseline to now. */
     'progress.markSeen': { input: { key: string }; output: { ok: boolean } }
+    /** Add a root path to scan, for a host whose workspaces Orca does not list here. */
+    'progress.addRoot': { input: { path: string }; output: { ok: boolean } }
     /** Move every task's baseline to now. */
     'progress.markAllSeen': { input: Record<string, never>; output: { count: number } }
   }

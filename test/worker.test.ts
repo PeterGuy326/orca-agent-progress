@@ -18,7 +18,10 @@ async function workspaceWith(state: State): Promise<{ root: string, file: string
 }
 
 /** Just enough of `orca` for the worker: a workspace list, settings, and the panel surface. */
-function fakeOrca(workspaces: { id: string, name: string, path: string }[]) {
+function fakeOrca(
+  workspaces: { id: string, name: string, path: string }[],
+  settings: Record<string, unknown> = {}
+) {
   const handlers = new Map<string, (input: unknown) => unknown>()
   const posted: { event: string, payload: unknown }[] = []
   return {
@@ -43,7 +46,13 @@ function fakeOrca(workspaces: { id: string, name: string, path: string }[]) {
         post: (event: string, payload: unknown) => posted.push({ event, payload })
       },
       storage: { get: async () => null, set: async () => {}, delete: async () => {}, keys: async () => [], onDidChange: () => ({ dispose() {} }) },
-      settings: { get: async (key: string) => (key === 'stateDir' ? '.progress' : undefined), onDidChange: () => ({ dispose() {} }) },
+      settings: {
+        get: async (key: string) => (key === 'stateDir' ? '.progress' : settings[key]),
+        set: async (key: string, value: unknown) => {
+          settings[key] = value
+        },
+        onDidChange: () => ({ dispose() {} })
+      },
       secrets: { get: async () => null, set: async () => {}, delete: async () => {}, protection: async () => 'none' },
       grantedCapabilities: ['workspace:read', 'agent:read', 'settings:own'],
       log: () => {}
@@ -124,6 +133,40 @@ test('the delta line names the plan changes, not just the movement', async () =>
     assert.match(delta, /距你上次查看/)
     assert.match(delta, /12→3↓/)
     assert.match(delta, /计划变更 2 次/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a root the person added is scanned when the host lists no workspaces', async () => {
+  const { root } = await workspaceWith(state())
+  try {
+    const settings: Record<string, unknown> = { extraRoots: root }
+    const fake = fakeOrca([], settings)
+    // @ts-expect-error -- partial host, as above.
+    await activate(fake.orca)
+    const snapshot = (await fake.handlers.get('progress.snapshot')!({})) as {
+      tasks: { slug: string }[]
+      workspaces: number
+    }
+    assert.equal(snapshot.tasks.length, 1)
+    assert.equal(snapshot.tasks[0]!.slug, 'login')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('adding a root writes it to settings, so the next scan sees it', async () => {
+  const { root } = await workspaceWith(state())
+  try {
+    const settings: Record<string, unknown> = {}
+    const fake = fakeOrca([], settings)
+    // @ts-expect-error -- partial host, as above.
+    await activate(fake.orca)
+    await fake.handlers.get('progress.addRoot')!({ path: root })
+    assert.equal(settings.extraRoots, root)
+    const snapshot = (await fake.handlers.get('progress.snapshot')!({})) as { tasks: unknown[] }
+    assert.equal(snapshot.tasks.length, 1)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

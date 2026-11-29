@@ -1,6 +1,7 @@
 // The plugin's worker: it reads the `.progress` files the CLI writes in each workspace, adds the
 // git signal Orca already has on disk, and answers the panel. Nothing here guesses a percentage:
 // a milestone counts only after the agent ran its own check and recorded it.
+import { existsSync, readdirSync } from 'node:fs'
 import { readdir, readFile, writeFile, rename } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { execFile } from 'node:child_process'
@@ -24,17 +25,11 @@ export default async function activate(orca) {
     const errors = []
     /** @type {any[]} */
     const tasks = []
-    let workspaces = []
-    try {
-      const listed = await orca.host.call('workspace.list', { includeStatus: true })
-      workspaces = Array.isArray(listed?.workspaces) ? listed.workspaces : []
-    } catch (error) {
-      errors.push(`workspace.list: ${message(error)}`)
-    }
-
+    const { roots, workspaces } = await resolveRoots(orca)
     const dirName = await stateDirName()
+    orca.log(`scan: ${roots.length} root(s), dir=${dirName}`)
     const seen = new Set()
-    for (const workspace of workspaces) {
+    for (const workspace of roots) {
       if (!workspace?.path) {
         continue
       }
@@ -42,7 +37,8 @@ export default async function activate(orca) {
       let names = []
       try {
         names = (await readdir(dir)).filter((name) => name.endsWith('.json'))
-      } catch {
+      } catch (error) {
+        orca.log(`miss: ${workspace.path} (${message(error)})`)
         continue
       }
       for (const name of names) {
@@ -87,6 +83,16 @@ export default async function activate(orca) {
     const raw = JSON.parse(await readFile(file, 'utf8'))
     stampSeen(raw)
     await writeJson(file, raw)
+    return { ok: true }
+  })
+
+  orca.panels.handle('progress.addRoot', async ({ path }) => {
+    const current = String((await orca.settings.get('extraRoots')) ?? '')
+    const lines = current.split('\n').map((line) => line.trim()).filter(Boolean)
+    if (!lines.includes(String(path).trim())) {
+      lines.push(String(path).trim())
+      await orca.settings.set('extraRoots', lines.join('\n'))
+    }
     return { ok: true }
   })
 
@@ -153,6 +159,86 @@ function counts(snapshot) {
   const blocked = snapshot.tasks.filter((task) => task.blocked).length
   const working = snapshot.tasks.filter((task) => task.agentState === 'working').length
   return { working, blocked }
+}
+
+/** Where a task can live: Orca's workspaces on every host, plus any root the person added. */
+async function resolveRoots(orca) {
+  /** @type {{ id: string, name: string, path: string }[]} */
+  const roots = []
+  const seen = new Set()
+  let workspaces = []
+
+  const add = (id, name, path) => {
+    const resolved = toReadablePath(path)
+    if (!resolved || seen.has(resolved)) {
+      return
+    }
+    seen.add(resolved)
+    roots.push({ id: String(id ?? resolved), name: String(name ?? basename(resolved)), path: resolved })
+  }
+
+  try {
+    const listed = await orca.host.call('workspace.list', { includeStatus: true })
+    workspaces = Array.isArray(listed?.workspaces) ? listed.workspaces : []
+    for (const workspace of workspaces) {
+      add(workspace.id, workspace.name, workspace.path)
+    }
+  } catch (error) {
+    orca.log(`workspace.list failed: ${message(error)}`)
+  }
+
+  if (roots.length === 0) {
+    try {
+      const projects = await orca.host.call('project.list', undefined)
+      for (const project of projects?.projects ?? []) {
+        add(project.id, project.name, project.path)
+      }
+    } catch (error) {
+      orca.log(`project.list failed: ${message(error)}`)
+    }
+  }
+
+  for (const line of String((await orca.settings.get('extraRoots')) ?? '').split('\n')) {
+    const trimmed = line.trim()
+    if (trimmed) {
+      add(trimmed, basename(trimmed.replace(/[\\/]+$/, '')), trimmed)
+    }
+  }
+
+  return { roots, workspaces }
+}
+
+/** Orca on Windows reports a WSL workspace as /home/you/project; read that through the WSL share. */
+function toReadablePath(path) {
+  if (typeof path !== 'string' || !path) {
+    return null
+  }
+  if (process.platform !== 'win32' || !path.startsWith('/') || existsSync(path)) {
+    return path
+  }
+  for (const distro of wslDistros()) {
+    const candidate = `\\\\wsl.localhost\\${distro}${path.replace(/\//g, '\\')}`
+    if (existsSync(candidate)) {
+      return candidate
+    }
+  }
+  return path
+}
+
+let distros = null
+function wslDistros() {
+  if (distros) {
+    return distros
+  }
+  distros = []
+  for (const share of ['\\\\wsl.localhost', '\\\\wsl$']) {
+    try {
+      distros.push(...readdirSync(share))
+    } catch {
+      // Not on Windows, or no WSL: nothing to map.
+    }
+  }
+  return distros
 }
 
 async function buildRow(workspace, raw, file, agentStates) {

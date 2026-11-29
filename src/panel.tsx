@@ -7,6 +7,7 @@ import {
   Button,
   Callout,
   EmptyState,
+  Input,
   Heading,
   Progress,
   Row,
@@ -23,6 +24,7 @@ const snapshot = atom<Snapshot | null>(null)
 const loading = atom(true)
 const failure = atom<string | null>(null)
 const busy = atom<string | null>(null)
+const rootDraft = atom('')
 
 let refreshing = false
 
@@ -51,6 +53,16 @@ async function markSeen(task: TaskRow): Promise<void> {
   } finally {
     set(busy, null)
   }
+}
+
+async function addRoot(path: string): Promise<void> {
+  const trimmed = path.trim()
+  if (!trimmed) {
+    return
+  }
+  await plugin.request('progress.addRoot', { path: trimmed })
+  set(rootDraft, '')
+  await refresh()
 }
 
 export function setup(): void {
@@ -101,11 +113,26 @@ export default function Panel() {
       ) : null}
 
       {data && data.tasks.length === 0 ? (
-        <EmptyState
-          title="还没有任务在记录进度"
-          description="先在工作区里跑 cli/progress init，再让 agent 每完成一个可验收节点打一次点；这里就会出现节点、失败测试趋势和计划变更。"
-          icon="gauge"
-        />
+        <Stack gap="sm">
+          <EmptyState
+            title="还没有任务在记录进度"
+            description="先在工作区里跑 cli/progress init，再让 agent 每完成一个可验收节点打一次点；这里就会出现节点、失败测试趋势和计划变更。"
+            icon="gauge"
+          />
+          <Text size="xs" muted>
+            如果这个 host 上看不到你的工作区（比如 agent 跑在 WSL 里），把工作区路径贴进来：
+          </Text>
+          <Input
+            label="工作区路径"
+            placeholder="\\\\wsl.localhost\\Ubuntu-22.04\\home\\you\\project"
+            value={read(rootDraft)}
+            onChange={(value) => set(rootDraft, value)}
+            onSubmit={(value) => void addRoot(value)}
+          />
+          <Button variant="outline" size="sm" icon="add" onPress={() => void addRoot(read(rootDraft))}>
+            加入这个路径
+          </Button>
+        </Stack>
       ) : null}
 
       {data?.tasks.map((task) => (
