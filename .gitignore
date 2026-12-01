@@ -1,3 +1,4 @@
 node_modules/
 .orca/
 *.plugin.tmp
+.orca/shots/

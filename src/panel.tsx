@@ -153,7 +153,9 @@ function TaskCard({ task, busy }: { task: TaskRow; busy: boolean }) {
   return (
     <Box direction="column" gap="xs" padding="sm" border radius="md" background="card">
       <Row justify="between" align="center">
-        <Text weight="semibold">{task.title}</Text>
+        <Box direction="row" grow shrink>
+          <Text weight="semibold">{task.title}</Text>
+        </Box>
         <Row gap="xs">
           {task.blocked ? <Badge tone="warning">阻塞</Badge> : null}
           {task.replans > 0 ? <Badge tone="accent">⟳{task.replans}</Badge> : null}
@@ -222,7 +224,7 @@ function agentLabel(state: NonNullable<TaskRow['agentState']>): string {
 
 /** One node, so a screen reader and the panel's own tests read the same sentence. */
 function metaLine(task: TaskRow, trend: string): string {
-  const parts = [task.workspace, `计划 v${task.planVersion}`]
+  const parts: string[] = [task.workspace, `计划 v${task.planVersion}`]
   if (trend) {
     parts.push(trend)
   }

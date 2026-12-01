@@ -69,7 +69,8 @@ export default async function activate(orca) {
     return { tasks, workspaces: workspaces.length, errors, scannedAt: Date.now() }
   }
 
-  orca.panels.handle('progress.snapshot', async ({ limit }) => {
+  orca.panels.handle('progress.snapshot', async (input) => {
+    const { limit } = input ?? {}
     const snapshot = await scan()
     const max = Number.isInteger(limit) && limit > 0 ? limit : Number(await orca.settings.get('rowLimit')) || 8
     return { ...snapshot, tasks: snapshot.tasks.slice(0, max) }
