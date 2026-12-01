@@ -6,6 +6,9 @@
 差分 = 距你上次查看之后发生了什么
 """
 import argparse
+import base64
+import html
+import io
 import json
 import os
 import re
@@ -677,6 +680,110 @@ def cmd_log(a, root):
         print(f"{c.dim(ev['at'][11:19])}  {col(sym).ljust(2)} {ev['text']}")
 
 
+CSS = '<style>\nhtml,body{margin:0;font:13px/1.6 var(--font-sans,system-ui);color:var(--foreground,#e8e8ec)}\n.wrap{padding:12px 14px;border:1px solid var(--border,#3a3a44);border-radius:12px;background:var(--card,#232329)}\n.head{display:flex;justify-content:space-between;align-items:center;gap:8px}\n.h-title{font-weight:600;font-size:14px}\n.badge{padding:1px 8px;border-radius:99px;border:1px solid var(--border,#4a4a55);font-size:11px;color:var(--muted-foreground,#a0a0ab)}\n.bar{height:6px;border-radius:99px;background:#3a3a44;margin:9px 0 5px;overflow:hidden}\n.bar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#7aa2f7,#bb9af7)}\n.meta{color:var(--muted-foreground,#9a9aa6);font-size:11.5px}\n.dec{margin-top:9px;padding:8px 10px;border-left:3px solid #e0af68;background:#2c2718;border-radius:0 8px 8px 0}\n.dec b{color:#e0af68}\n.im{display:block;max-width:100%;max-height:220px;height:auto;border-radius:8px;border:1px solid var(--border,#444);margin:6px 0}\n.row{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}\na{color:#8ab4f8;text-decoration:none;border:1px solid var(--border,#4a4a55);border-radius:7px;padding:3px 9px;font-size:11.5px}\na:hover{text-decoration:underline}\n.cap{font-size:11px;color:var(--muted-foreground,#9a9aa6)}\n</style>'
+
+
+def esc(text):
+    return html.escape(str(text), quote=True)
+
+
+def mime_of_ext(path):
+    ext = os.path.splitext(path)[1].lower()
+    return {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".webp": "image/webp", ".gif": "image/gif", ".svg": "image/svg+xml"}.get(ext)
+
+
+def deliverables_of(st, root):
+    """Flatten node evidence into a small list the chat card can draw."""
+    out = []
+    for m in st["plan"]:
+        for d in m.get("deliverables") or []:
+            out.append({"kind": "image" if mime_of_ext(d.get("value", "")) else "link",
+                        "label": d.get("label") or os.path.basename(d.get("value", "")),
+                        "value": d.get("value", ""), "dir": root})
+        for d in m.get("links") or []:
+            out.append({"kind": "link", "label": d.get("label") or d.get("value", ""),
+                        "value": d.get("value", ""), "dir": root})
+        if m.get("pr"):
+            out.append({"kind": "pr", "label": "PR " + str(m["pr"]), "value": str(m["pr"]), "dir": root})
+        if m.get("commit"):
+            out.append({"kind": "commit", "label": str(m["commit"])[:7], "value": str(m["commit"]), "dir": root})
+    rank = {"image": 0, "pr": 1, "commit": 2, "link": 3}
+    return sorted(out, key=lambda d: rank[d["kind"]])[:8]
+
+
+def build_chat_card(st, root, title):
+    """A single self-contained HTML: progress, thumbnails, clickable links, decisions."""
+    done = len([m for m in st["plan"] if m["done"]])
+    total = len(st["plan"])
+    pct = round(done / total * 100) if total else 0
+    parts = ['<!doctype html><meta charset="utf-8"><title>' + esc(title) + '</title>']
+    parts.append(CSS)
+    parts.append('<div class="wrap"><div class="head"><span class="h-title">' + esc(title) +
+                 '</span><span class="badge">' + str(done) + '/' + str(total) + ' &middot; ' + str(pct) + '%</span></div>')
+    parts.append('<div class="bar"><i style="width:' + str(pct) + '%"></i></div>')
+    meta = "计划 v" + str(st.get("plan_version", 1))
+    if st.get("replans"):
+        meta += " · 改过 " + str(len(st["replans"])) + " 次"
+    t = st.get("tests") or {}
+    if t.get("fail") is not None:
+        meta += " · 失败测试 " + str(t["fail"])
+    if st.get("questions"):
+        meta += " · 未决 " + str(st["questions"])
+    parts.append('<div class="meta">' + esc(meta) + '</div>')
+    if st.get("blocked"):
+        parts.append('<div class="dec"><b>⚠ 等你处理：</b>' + esc(st["blocked"]) + '</div>')
+    for m in st["plan"]:
+        d = m.get("decision") or {}
+        if d.get("state") == "pending":
+            parts.append('<div class="dec"><b>需要你决定：</b>' + esc(d.get("text", "")) +
+                         '<div class="cap">在 Orca 的 Agent Progress 面板点「同意 / 驳回」，或直接回复我</div></div>')
+    for item in deliverables_of(st, root):
+        if item["kind"] == "image":
+            path = item["value"]
+            full = path if os.path.isabs(path) else os.path.join(item["dir"], path)
+            mime = mime_of_ext(path)
+            try:
+                with open(full, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode("ascii")
+                if len(b64) > 600000:
+                    raise ValueError("too large")
+                parts.append('<img class="im" alt="' + esc(item["label"]) + '" src="data:' + mime + ';base64,' + b64 + '">')
+                parts.append('<div class="cap">' + esc(item["label"]) + '</div>')
+            except (OSError, ValueError):
+                parts.append('<div class="cap">▣ ' + esc(item["label"]) + '（图片太大或读不到：' + esc(full) + '）</div>')
+        elif item["kind"] in ("commit", "pr"):
+            href = item["value"] if str(item["value"]).startswith("http") else "#"
+            parts.append('<div class="row"><a href="' + esc(href) + '" target="_blank" rel="noreferrer">' + esc(item["label"]) + '</a></div>')
+        elif str(item["value"]).startswith(("http://", "https://")):
+            parts.append('<div class="row"><a href="' + esc(item["value"]) + '" target="_blank" rel="noreferrer">' + esc(item["label"]) + '</a></div>')
+        else:
+            parts.append('<div class="cap">' + esc(item["label"]) + ' → ' + esc(item["value"]) + '</div>')
+    parts.append('</div>')
+    return "\n".join(parts)
+
+
+def cmd_report(a, root):
+    """Emit an inline Orca visual directive so an agent's own reply carries the deliverables."""
+    st = find_task(root, a.task)
+    refresh_git(root, st)
+    title = st.get("title") or st["slug"]
+    scratch = os.environ.get("ORCA_CHAT_SCRATCH_DIR") or ""
+    if not scratch or not os.path.isdir(scratch):
+        print("（不在 Orca 会话里，无法内联；终端视图如下）")
+        print(render(st, C(color_on(a))))
+        return
+    out = a.out or "p" + str(int(time.time() * 1000))[-12:] + ".html"
+    if not out.endswith(".html"):
+        out += ".html"
+    path = os.path.join(scratch, out)
+    with io.open(path, "w", encoding="utf-8") as f:
+        f.write(build_chat_card(st, st.get("repo") or os.path.dirname(root), title))
+    print('::orca-visual{file="' + out + '" title="' + title[:120].replace('"', "") + '"}')
+    print()
+    print(render(st, C(False)))
+
+
 def cmd_ps(a, root):
     c = C(color_on(a))
     print(render_ps(all_tasks(root), c))
@@ -805,6 +912,9 @@ def main(argv):
     sp.add_argument("--json", action="store_true")
 
     add("ps", cmd_ps, "所有任务一屏")
+
+    sp = add("report", cmd_report, "把这个任务的交付物内联进当前 Orca 会话回复")
+    sp.add_argument("--out", help="scratch 里的 HTML 文件名")
 
     sp = add("log", cmd_log, "决策与事件轨迹")
     sp.add_argument("-n", type=int, default=25)

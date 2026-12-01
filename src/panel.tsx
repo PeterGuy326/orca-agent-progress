@@ -208,7 +208,7 @@ function TaskCard({ task, busy }: { task: TaskRow; busy: boolean }) {
         </Text>
       ))}
 
-      {task.decisions
+      {(task.decisions ?? [])
         .filter((decision) => decision.state === 'pending')
         .map((decision) => (
           <Box key={decision.text} direction="column" gap="xs" padding="sm" radius="sm" background="warning">
@@ -238,7 +238,7 @@ function TaskCard({ task, busy }: { task: TaskRow; busy: boolean }) {
           </Box>
         ))}
 
-      <Evidence items={task.deliverables} />
+      <Evidence items={task.deliverables ?? []} />
 
       <Row justify="between" align="center">
         <Text size="xs" muted>

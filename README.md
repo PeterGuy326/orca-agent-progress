@@ -72,6 +72,32 @@ chmod +x ~/.local/bin/progress
 把 [`docs/AGENTS-snippet.md`](docs/AGENTS-snippet.md) 贴进仓库或全局的 `AGENTS.md`。
 三条硬规矩：节点必须可执行验证、跑过命令才准 `done`、改计划先 `replan` 写原因。
 
+## 会话结果里也要直接可见（不是只有侧边栏）
+
+侧边栏面板是给你"随时瞄一眼"的。但 agent 的**每一次会话结果**里，交付物也得直接摆出来，
+而不是丢一句"已改好，文件在 xxx"。
+
+Orca 有现成的内联机制：agent 回复里独立一行写 `::orca-visual{file="…" title="…"}`，
+对应的 HTML 就渲染进会话结果。`progress report` 就是为它服务的：
+
+```bash
+progress report <slug>
+```
+
+它做三件事：
+
+1. 生成一张自包含 HTML 卡片到当前会话的 scratch 目录（图片以 data URL 内嵌，不依赖外部文件）
+2. 打印那行 `::orca-visual` 指令
+3. 旁边附上终端文本视图，方便你自己核对
+
+agent 只要把那行指令**原样**放进回复的独立一行（不要包在代码块里），这张卡就长在它自己的
+回复里：进度条、失败测试趋势、产出截图缩略图、PR/commit/文档按钮、待你决定的事。
+
+不在 Orca 会话里时（没有 `ORCA_CHAT_SCRATCH_DIR`），命令自动退化成终端视图，不会报错。
+
+`docs/AGENTS-snippet.md` 已经写好了这条规矩：**这一轮只要产出了图、改了代码、建了 PR，
+或者卡在需要人决定的事上，回复里就必须带上 `progress report` 的输出。**
+
 ## 交付物与审批：AI-native 的信息密度
 
 进度条只回答"做到哪了"，人真正要看的是"**做出来什么、要不要我决定、代码在哪**"。
