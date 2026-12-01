@@ -1,6 +1,24 @@
 // The panel ↔ worker contract, declared once: src/panel.tsx and worker/main.mjs both read it.
 export {}
 
+/** Something the task produced that a person can open: a screenshot, a PR, a commit, a doc. */
+export type Deliverable = {
+  kind: 'image' | 'link' | 'commit' | 'pr'
+  label: string
+  /** The URL to open, or — for an image — the plugin-relative path to `Image src`. */
+  value: string
+  /** The original path or URL, shown when there is no preview. */
+  raw?: string
+}
+
+/** A question the task is waiting on a person to answer. */
+export type Decision = {
+  text: string
+  state: 'pending' | 'approved' | 'rejected'
+  at: string
+  note?: string
+}
+
 /** One task as the panel draws it. Everything here is evidence, never a guessed percentage. */
 export type TaskRow = {
   /** Stable id: `<workspaceId>:<slug>`, what `progress.markSeen` takes. */
@@ -30,6 +48,10 @@ export type TaskRow = {
   blocked: string | null
   /** The next few unverified milestones. */
   pending: string[]
+  /** What this task has produced, newest first: images first, then PRs, commits and links. */
+  deliverables: Deliverable[]
+  /** Questions waiting on a person; the panel shows them above everything else. */
+  decisions: Decision[]
   /** ISO time of the last write. */
   updatedAt: string | null
   /** Human-readable "since you last looked" delta lines. */
@@ -56,6 +78,8 @@ declare module 'orca' {
     'progress.snapshot': { input: { limit?: number }; output: Snapshot }
     /** Move one task's "since you last looked" baseline to now. */
     'progress.markSeen': { input: { key: string }; output: { ok: boolean } }
+    /** Answer a task's pending decision: `text` names the question being answered. */
+    'progress.decide': { input: { key: string; text: string; approved: boolean }; output: { ok: boolean } }
     /** Add a root path to scan, for a host whose workspaces Orca does not list here. */
     'progress.addRoot': { input: { path: string }; output: { ok: boolean } }
     /** Move every task's baseline to now. */

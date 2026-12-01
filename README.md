@@ -6,9 +6,10 @@
 - **趋势** = 失败测试数在降、commit 在增、未决问题在收敛（过程自然产生，不依赖一开始猜对）
 - **差分** = 距你上次查看之后发生了什么（这才是人感知进度的方式）
 
-![原型：三个任务的状态](docs/prototype-populated.png)
+![面板在 Orca 里真实渲染：一张任务卡带着定价页预览图、commit 按钮和一条待你决定的审批](docs/panel-live.png)
 
-一眼三条任务：一个阻塞（琥珀）、一个在跑（紫色进度）、一个已验收完（绿色）。
+不只是"做到哪了"——每张卡都摆出**能打开的东西**：产出截图直接缩略显示、PR/commit 一键跳
+GitHub、需要你拍板的事给「同意 / 驳回」按钮。
 
 计划被推翻时进度条会**掉下去**，但旁边会多出 `⟳` 和原因——那不是变慢，是变难了。这
 恰恰是你需要的信息，而不是一个平滑撒谎的百分比。
@@ -71,6 +72,33 @@ chmod +x ~/.local/bin/progress
 把 [`docs/AGENTS-snippet.md`](docs/AGENTS-snippet.md) 贴进仓库或全局的 `AGENTS.md`。
 三条硬规矩：节点必须可执行验证、跑过命令才准 `done`、改计划先 `replan` 写原因。
 
+## 交付物与审批：AI-native 的信息密度
+
+进度条只回答"做到哪了"，人真正要看的是"**做出来什么、要不要我决定、代码在哪**"。
+所以每个节点都可以挂上这三类东西：
+
+| 参数 | 面板上长什么样 | 例子 |
+| --- | --- | --- |
+| `--deliverable "标题:路径"` | 一张缩略图（相对仓库根的图片），点开看大图 | `--deliverable "定价页预览:demo/pricing.png"` |
+| `--pr 512` | `PR 512` 按钮，跳到仓库的 pull request | 仓库有 `origin` 时自动拼 URL |
+| `--commit 88be102` | `88be102` 按钮，跳到那次提交 | 同上 |
+| `--link "标题:https://…"` | `链接 标题` 按钮 | 设计稿、文档、外部 dashboard |
+| `--decision "确认…"` | 琥珀色块 + **同意 / 驳回** 按钮 | 需要你拍板的事 |
+
+```bash
+progress add "三档价格正确渲染" \
+  --deliverable "定价页预览:demo/deliverables/pricing.png" --commit 88be102
+progress add "OAuth 回调走通" --pr 512
+progress add "上线前确认价格文案" --decision "确认：¥9 / ¥29 / ¥99 三档文案能否上线"
+progress attach 2 --deliverable "结算页:demo/deliverables/checkout.png"   # 补到已有节点
+```
+
+点「同意」后写回状态文件（`decided_at`），你的下一次 `progress log` 就能读到结论；
+agent 不需要猜你点没点。
+
+图片必须能被 Orca 读到（插件只在插件目录里显示图片），所以 worker 会把工作区里的图片**复制
+一次**到插件自己的 `assets/deliverables/`，按内容哈希命名，不会重复复制。
+
 ## 每条任务在说什么
 
 | 字段 | 读法 |
@@ -84,6 +112,9 @@ chmod +x ~/.local/bin/progress
 | `⚠ 阻塞` | 唯一需要你立刻介入的状态 |
 | `距你上次查看` | 你上次点"我看到了"（或跑 `progress status`）之后的变化 |
 | `agent 在等你` | Orca 自己的 pane 状态，不用你猜 |
+| `▣ 定价页预览` | 节点产出的图片，直接缩略显示 |
+| `PR 512` / `88be102` | 可点击跳到 GitHub 的 PR / 提交 |
+| `需要你决定` | 琥珀色块，就地「同意 / 驳回」 |
 
 排序：有阻塞的置顶，其余按最近更新。
 

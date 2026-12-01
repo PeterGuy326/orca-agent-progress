@@ -9,16 +9,18 @@ import {
   EmptyState,
   Input,
   Heading,
+  Image,
   Progress,
   Row,
   Spinner,
   Stack,
   Text,
+  host,
   plugin,
   read,
   set
 } from 'orca'
-import type { Snapshot, TaskRow } from './protocol'
+import type { Decision, Deliverable, Snapshot, TaskRow } from './protocol'
 
 const snapshot = atom<Snapshot | null>(null)
 const loading = atom(true)
@@ -42,6 +44,23 @@ async function refresh(): Promise<void> {
   } finally {
     set(loading, false)
     refreshing = false
+  }
+}
+
+async function openExternal(url: string): Promise<void> {
+  if (!/^https?:\/\//.test(url)) {
+    return
+  }
+  await host.call('shell.openExternal', { url })
+}
+
+async function decide(task: TaskRow, decision: Decision, approved: boolean): Promise<void> {
+  set(busy, task.key)
+  try {
+    await plugin.request('progress.decide', { key: task.key, text: decision.text, approved })
+    await refresh()
+  } finally {
+    set(busy, null)
   }
 }
 
@@ -189,6 +208,38 @@ function TaskCard({ task, busy }: { task: TaskRow; busy: boolean }) {
         </Text>
       ))}
 
+      {task.decisions
+        .filter((decision) => decision.state === 'pending')
+        .map((decision) => (
+          <Box key={decision.text} direction="column" gap="xs" padding="sm" radius="sm" background="warning">
+            <Text size="sm" weight="medium">
+              {`需要你决定：${decision.text}`}
+            </Text>
+            <Row gap="xs">
+              <Button
+                size="sm"
+                variant="solid"
+                tone="success"
+                disabled={busy}
+                onPress={() => void decide(task, decision, true)}
+              >
+                同意
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                tone="danger"
+                disabled={busy}
+                onPress={() => void decide(task, decision, false)}
+              >
+                驳回
+              </Button>
+            </Row>
+          </Box>
+        ))}
+
+      <Evidence items={task.deliverables} />
+
       <Row justify="between" align="center">
         <Text size="xs" muted>
           {task.agentState ? agentLabel(task.agentState) : '状态未知'}
@@ -204,6 +255,54 @@ function TaskCard({ task, busy }: { task: TaskRow; busy: boolean }) {
         </Button>
       </Row>
     </Box>
+  )
+}
+
+const CLI_LABEL: Record<Deliverable['kind'], string> = {
+  image: '图',
+  pr: 'PR',
+  commit: 'commit',
+  link: '链接'
+}
+
+function Evidence({ items }: { items: Deliverable[] }) {
+  const images = items.filter((item) => item.kind === 'image').slice(0, 2)
+  const others = items.filter((item) => item.kind !== 'image').slice(0, 4)
+  if (images.length === 0 && others.length === 0) {
+    return null
+  }
+  return (
+    <Stack gap="xs">
+      {images.map((item) => (
+        <Box key={item.value} direction="column" gap="none">
+          <Image src={item.value} alt={item.label} size="full" fit="contain" rounded />
+          <Text size="xs" muted>
+            {item.label}
+          </Text>
+        </Box>
+      ))}
+      {others.length > 0 ? (
+        <Box direction="row" gap="xs" wrap>
+          {others.map((item) =>
+            /^https?:\/\//.test(item.value) ? (
+              <Button
+                key={item.value}
+                size="sm"
+                variant="ghost"
+                icon={item.kind === 'pr' ? 'branch' : item.kind === 'commit' ? 'file' : 'open-external'}
+                onPress={() => void openExternal(item.value)}
+              >
+                {item.kind === 'commit' ? item.label : item.kind === 'pr' ? item.label : `链接 ${item.label}`}
+              </Button>
+            ) : (
+              <Text key={item.value} size="xs" muted>
+                {`${CLI_LABEL[item.kind]} ${item.label}`}
+              </Text>
+            )
+          )}
+        </Box>
+      ) : null}
+    </Stack>
   )
 }
 

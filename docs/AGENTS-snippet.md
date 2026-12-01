@@ -42,3 +42,28 @@ progress watch --tests-cmd "<测试命令>"   # 自动采失败数趋势
 ```
 
 Orca 里打开 **Agent Progress** 面板，看的就是同一份状态文件。
+
+## 交付物：让卡片说清楚"做出来什么"
+
+只写文字节点，人还是看不出成果。每个节点**尽量带上能打开的东西**：
+
+```bash
+# 截图 / 设计稿（路径相对仓库根，面板会显示缩略图）
+progress add "定价页三档价格正确渲染" \
+  --deliverable "定价页预览:demo/deliverables/pricing.png" \
+  --commit 88be102
+
+# PR / issue / 文档
+progress add "OAuth 回调走通" --pr 512
+progress add "接口约定" --link "设计文档:https://example.com/doc"
+
+# 已经做完的节点也能补
+progress attach 2 --deliverable "结算页:demo/deliverables/checkout.png"
+
+# 需要人拍板的事：面板上会出现「同意 / 驳回」按钮
+progress add "上线前确认价格文案" --decision "确认：¥9 / ¥29 / ¥99 三档文案能否上线"
+```
+
+**什么时候必须用 `--decision`**：凡是需要人做选择、给凭证、点发布、确认文案的，都不要只在
+`--blocked` 里写一句话——那种只能看，不能点。写成 decision，人就地在面板上同意/驳回，
+你的下一次 turn 用 `progress log` 就能看到结论。

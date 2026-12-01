@@ -350,6 +350,16 @@ def render(st, c, width=10):
     if not total:
         lines.append("  " + (c.dim("还没有节点：progress add \"<可验收的条件>\"") if c else "还没有节点"))
 
+    decisions = [m for m in st["plan"] if (m.get("decision") or {}).get("state") == "pending"]
+    for m in decisions:
+        t = "⚑ 待你决定：" + m["decision"]["text"]
+        lines.append("  " + (c.yellow(t) if c else t))
+    made = []
+    for m in st["plan"]:
+        made += [d for d in (m.get("deliverables") or [])]
+    for d in made[:2]:
+        t = "▣ " + (d.get("label") or "交付物") + " → " + d["value"]
+        lines.append("  " + (c.cyan(t) if c else t))
     pend = [m for m in st["plan"] if not m["done"]][:3]
     for m in pend:
         lines.append("  " + (c.dim(f"○ {m['id']}. {m['text']}") if c else f"○ {m['id']}. {m['text']}"))
@@ -441,14 +451,61 @@ def cmd_init(a, root):
         print("（当前目录不是 git 仓库，commit 信号不可用）")
 
 
+def parse_kv(items):
+    """`标题:值` 或纯 URL -> [{label, value}]。"""
+    out = []
+    for raw in items or []:
+        raw = raw.strip()
+        if not raw:
+            continue
+        if ":" in raw and not raw.startswith(("http://", "https://")):
+            label, value = raw.split(":", 1)
+            out.append({"label": label.strip(), "value": value.strip()})
+        else:
+            out.append({"label": "", "value": raw})
+    return out
+
+
+def milestone_extras(a):
+    extras = {}
+    if getattr(a, "deliverable", None):
+        extras["deliverables"] = parse_kv(a.deliverable)
+    if getattr(a, "link", None):
+        extras["links"] = parse_kv(a.link)
+    if getattr(a, "commit", None):
+        extras["commit"] = a.commit
+    if getattr(a, "pr", None):
+        extras["pr"] = a.pr
+    if getattr(a, "decision", None):
+        extras["decision"] = {"text": a.decision, "state": "pending", "at": now()}
+    return extras
+
+
 def cmd_add(a, root):
     st = find_task(root, a.task)
     mid = max([m["id"] for m in st["plan"]] or [0]) + 1
-    st["plan"].append({"id": mid, "text": a.text, "done": False, "done_at": None})
+    milestone = {"id": mid, "text": a.text, "done": False, "done_at": None}
+    milestone.update(milestone_extras(a))
+    st["plan"].append(milestone)
     log(st, "add", a.text)
     snapshot(st)
     save(root, st)
     print(f"+ 节点 {mid}: {a.text}")
+
+
+def cmd_attach(a, root):
+    st = find_task(root, a.task)
+    m = pick_milestone(st, a.ref)
+    if not m:
+        die(f"找不到节点 {a.ref}")
+    for key, value in milestone_extras(a).items():
+        if key == "decision":
+            m["decision"] = value
+        else:
+            m[key] = value
+    log(st, "attach", m["text"])
+    save(root, st)
+    print(f"↳ 节点 {m['id']} 已附交付物/链接")
 
 
 def pick_milestone(st, ref):
@@ -545,6 +602,23 @@ def cmd_unblock(a, root):
     log(st, "unblock", "")
     save(root, st)
     print("✓ 解除阻塞")
+
+
+def cmd_decide(a, root):
+    st = find_task(root, a.task)
+    m = pick_milestone(st, a.ref)
+    if not m:
+        die(f"找不到节点 {a.ref}")
+    d = m.get("decision")
+    if not d:
+        die(f"节点 {m['id']} 没有需要你决定的事；先 add --decision \"...\"")
+    d["state"] = "approved" if a.approve else "rejected"
+    d["decided_at"] = now()
+    if a.note:
+        d["note"] = a.note
+    log(st, "decide", f"{d['state']}: {d['text']}")
+    save(root, st)
+    print(f"{'✓ 已批准' if a.approve else '✕ 已驳回'}: {d['text']}")
 
 
 def cmd_tests(a, root):
@@ -677,8 +751,27 @@ def main(argv):
     sp.add_argument("--slug")
     sp.add_argument("--force", action="store_true")
 
-    sp = add("add", cmd_add, "加一个待验收节点")
+    def extras(sp):
+        sp.add_argument("--deliverable", action="append", metavar="标题:路径或URL",
+                        help="这个节点产出的东西，可重复；路径可以是图片")
+        sp.add_argument("--link", action="append", metavar="标题:URL", help="相关链接，可重复")
+        sp.add_argument("--commit", help="关联的 commit")
+        sp.add_argument("--pr", help="关联的 PR 编号或 URL")
+        sp.add_argument("--decision", help="这条节点需要人拍板的事，写成一句话提问")
+        return sp
+
+    sp = extras(add("add", cmd_add, "加一个待验收节点"))
     sp.add_argument("text")
+
+    sp = extras(add("attach", cmd_attach, "给已有节点补交付物/链接/决定"))
+    sp.add_argument("ref")
+
+    sp = add("decide", cmd_decide, "批准或驳回一条待决定")
+    sp.add_argument("ref")
+    g = sp.add_mutually_exclusive_group(required=True)
+    g.add_argument("--approve", action="store_true")
+    g.add_argument("--reject", action="store_true")
+    sp.add_argument("--note", help="你的意见，留给 agent 看")
 
     sp = add("done", cmd_done, "节点验收通过")
     sp.add_argument("ref")
