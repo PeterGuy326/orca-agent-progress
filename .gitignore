@@ -2,3 +2,4 @@ node_modules/
 .orca/
 *.plugin.tmp
 .orca/shots/
+docs/panel-wide.png
